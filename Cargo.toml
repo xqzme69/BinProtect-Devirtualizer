@@ -1,0 +1,24 @@
+[package]
+name = "binprotect-devirt"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Static x86-64 PE devirtualizer and deobfuscator for noahware/binprotect"
+license = "MIT"
+repository = "https://github.com/xqzme69/BinProtect-Devirtualizer"
+readme = "README.md"
+keywords = ["reverse-engineering", "devirtualization", "deobfuscation", "pe", "x86-64"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+clap = { version = "4.6.6", features = ["derive"] }
+goblin = { version = "0.10.7", default-features = false, features = ["std", "pe32", "pe64", "endian_fd"] }
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0.18"
+z3 = { version = "0.20.2", features = ["vendored"] }
+
+[profile.release]
+lto = "thin"
+strip = true

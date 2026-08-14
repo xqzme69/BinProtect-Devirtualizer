@@ -1,0 +1,7 @@
+/target/
+/corpus/
+/tests/fixtures/
+
+*.dll
+*.exe
+*.pdb
