@@ -1,8 +1,9 @@
 # Test results
 
-Snapshot date: 2026-08-14. Protector source: `noahware/binprotect` main commit
-`437c5810dbebc766bd64fb4a12b66653855bdd57`. The test machine was Windows x86-64.
-Timings are useful for regression comparisons, not as general benchmarks.
+Snapshot date: 2026-08-21. Protector source: `noahware/binprotect` main commit
+`067c2db79196e4809685e9af1862fd3222a41d80`. The test machine was Windows x86-64.
+Timings are useful for regression comparisons, not as general benchmarks. Results
+from the earlier `437c5810` corpus are kept below as a compatibility record.
 
 ## Local gate
 
@@ -10,20 +11,48 @@ The release build passed:
 
 ```text
 cargo fmt --all -- --check
-cargo +1.88.0 check --release --locked
-cargo test --release --locked                     20 passed, 3 ignored
+cargo check --release --locked
+cargo test --release --locked                     21 passed, 4 ignored
 cargo clippy --release --all-targets --locked -- -D warnings
-cargo test --release --locked -- --include-ignored 23 passed
+cargo test --release --locked current_upstream_samples_match_golden_counts -- --ignored
+                                                    1 passed
 ```
 
-The three ignored tests use a locally generated authorized corpus. Set
-`BINPROTECT_CORPUS` to its root, or place it beside the repository as `../corpus`.
-They cover the complete pass set, five independently randomized VM outputs, and the
-real-world samples below. No corpus binary is tracked in the repository.
+`BINPROTECT_CURRENT_CORPUS` selects the current-main corpus. The three older ignored
+tests still use `BINPROTECT_CORPUS`. That older corpus was not present during this
+refresh, so its 2026-08-14 results are reported separately rather than presented as a
+new run. No corpus binary is tracked in the repository.
 
-## Desktop launch
+## Current upstream corpus
 
-The `v0.1.1` release build was started without arguments in a fresh Windows console.
+The current samples were built from source with MSVC 19.51 and protected by the
+locally built `067c2db7` executable. `freestanding-vm.exe` enables VM and opaque
+predicates with CFF, linear substitution, and MBA disabled. The other two use every
+default pass. `current-all.exe` is a larger CRT-linked stress input.
+
+| Sample | Protected size | VM segments | VM operations | Handler/source recovery | CFF | Native recovery | Analysis |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `freestanding-vm.exe` | 28,672 | 31 | 44 | 44 / 44 | 0 | 15 opaque | 0.009 s |
+| `freestanding-all.exe` | 106,496 | 75 | 93 | 93 / 93 | 2 dispatchers, 16 states, 16 edges | 297 linear, 648 MBA | 0.026 s |
+| `current-all.exe` | 20,865,024 | 16,047 | 18,313 | 18,313 / 18,313 | 3 dispatchers, 83 states, 82 edges | 1,422 linear, 3,101 MBA | 0.668 s |
+
+The small outputs have a base relocation directory with a nonzero size and RVA zero.
+Windows accepts them, while strict `goblin` parsing rejects the directory. The tool
+now skips unused PE directories but still requires a declared exception directory to
+parse and validates every runtime-function range it consumes.
+
+The original freestanding fixture and both protected copies returned the same code,
+`0xAD91D57A`. The CRT stress output did not finish within 120 seconds, so it is only
+counted as a static-analysis stress case. The protector also emitted one invalid
+`.pdata` range in each small sample and 15 in the stress sample. They remain explicit
+diagnostics in `analysis.json`.
+
+## Earlier baseline corpus
+
+Everything in this section was generated from binprotect commit `437c5810` on
+2026-08-14.
+
+The `v0.1.1` build was started without arguments in a fresh Windows console.
 It remained active in the native file picker with the window title
 `Select a protected PE executable` instead of exiting with code 2. `--version`, direct
 CLI input, and drag-and-drop argument handling use the same executable entry point.
@@ -62,7 +91,24 @@ outputs remain useful authorized stress inputs: VM discovery, handler recovery, 
 recovery, CFG reconstruction, and native pass recovery completed with the counts shown
 above. Diagnostics from malformed `.pdata` entries are retained in `analysis.json`.
 
-## Artifact hashes
+## Current artifact hashes
+
+```text
+binprotect.exe             A42D2A094A49628653F3AB28916DCED28C58FF2FE009D8D16340E9C44C8BFCC7
+freestanding-fixture.exe   A231360D9EED1017FDD3D2CF5492F80E7950E394D1DD0E6DDB438DD78A9D3EC8
+freestanding-vm.exe        5A612F8B929A9B11AD616CAC0FD5B67B7F24FE47DF136501F225610DE8DC660D
+freestanding-all.exe       05BDD744214EE0ECAD485B52FD955ACC02D564B426B67AB6983782700CD509CA
+current-fixture.exe        028E2770B6EDB2E49CFDA767FF920B83D9D2992977466C0F06422D297EC8DEF6
+current-all.exe            E0224608A8B143CEEAB6735770C994B36C7D79F8885B213E705E6F7799020879
+binprotect-devirt.exe      0FAFFB9CE102B52E19828D8202111B3159EAFDBE3B97E7C28067602467850432
+```
+
+The tested `v0.2.0` executable is 25,120,768 bytes. Z3 and the C/C++ runtime are
+linked statically. Its import table contains only Windows system DLLs:
+`KERNEL32.dll`, `comdlg32.dll`, `ntdll.dll`, and
+`api-ms-win-core-synch-l1-2-0.dll`.
+
+## Earlier baseline artifact hashes
 
 ```text
 binprotect.exe       623B908F21CB2F75644856354C9289CFC74F88C3DA7B20CC5C72E740F6B5CE28
@@ -75,7 +121,7 @@ xxhsum-vm-nosym.exe  EF90E00562BD88827A85D30FA158B9D8D03FBED57BA70B22ECEB1C3D634
 xxhsum-all.exe       FA2E60ED6FCA65D0224F9AFB30CE3A294D0D2A3D11387B493BD1D4A22D89A536
 ```
 
-The tested portable `binprotect-devirt.exe` is 16,614,400 bytes with SHA-256
+The earlier `v0.1.1` `binprotect-devirt.exe` is 16,614,400 bytes with SHA-256
 `950AC4739F1DC9330D9BFE5A05E9F92B9EF82D062349169F6D70818B0C881571`.
 Z3 and the C/C++ runtime are linked statically; its import table contains only Windows
 system DLLs, including `COMDLG32.dll` for the native file picker.

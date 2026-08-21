@@ -80,42 +80,84 @@ enum LogicalOperand {
     Other,
 }
 
+#[derive(Clone, Copy)]
 struct DispatchEntry {
     state: CffState,
     next_rva: u32,
     id_register: GpRegister,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct DispatchKey {
+    id_register: GpRegister,
+    id: u16,
+    block_rva: u32,
+}
+
+#[derive(Clone, Copy)]
+struct DispatchCandidate {
+    index: usize,
+    entry: DispatchEntry,
+}
+
+#[derive(Default)]
+struct DispatchWalk {
+    next: BTreeSet<DispatchKey>,
+    reaches_trap: bool,
+}
+
 pub fn recover_cff(image: &PeImage<'_>, vm_segments: &[VmSegment]) -> Result<CffAnalysis> {
     let instructions = logical_instructions(image, vm_segments)?;
-    let rva_indices = instructions
-        .iter()
-        .enumerate()
-        .map(|(index, instruction)| (instruction.rva, index))
-        .collect::<BTreeMap<_, _>>();
+    let mut rva_indices = BTreeMap::new();
+    for (index, instruction) in instructions.iter().enumerate() {
+        rva_indices.entry(instruction.rva).or_insert(index);
+    }
     let mut dispatchers = Vec::new();
     let diagnostics = Vec::new();
     let mut seen_markers = BTreeSet::new();
+    let mut seen_states = BTreeSet::new();
 
     for index in 0..instructions.len() {
-        let Some(mut dispatcher) = parse_dispatcher(&instructions, index) else {
+        let Some(dispatcher) = parse_dispatcher(&instructions, index) else {
             continue;
         };
 
-        if !seen_markers.insert(dispatcher.marker_rva) {
+        if !seen_markers.insert(dispatcher.marker_rva)
+            || !seen_states.insert(dispatcher_signature(&dispatcher))
+        {
             continue;
         }
 
-        dispatcher.setters = find_setters(&instructions, &rva_indices, &dispatcher);
-        dispatcher.edges = infer_edges(&instructions, &dispatcher);
-
         dispatchers.push(dispatcher);
+    }
+
+    for dispatcher in parse_distributed_dispatchers(&instructions, &rva_indices) {
+        if seen_states.insert(dispatcher_signature(&dispatcher)) {
+            dispatchers.push(dispatcher);
+        }
+    }
+
+    dispatchers.sort_by_key(|dispatcher| dispatcher.marker_rva);
+
+    for dispatcher in &mut dispatchers {
+        dispatcher.setters = find_setters(&instructions, &rva_indices, dispatcher);
+        dispatcher.edges = infer_edges(&instructions, dispatcher);
     }
 
     Ok(CffAnalysis {
         dispatchers,
         diagnostics,
     })
+}
+
+fn dispatcher_signature(dispatcher: &CffDispatcher) -> Vec<(u16, u32)> {
+    let mut states = dispatcher
+        .states
+        .iter()
+        .map(|state| (state.id, state.block_rva))
+        .collect::<Vec<_>>();
+    states.sort_unstable();
+    states
 }
 
 pub fn render_text(analysis: &CffAnalysis) -> String {
@@ -366,7 +408,8 @@ fn parse_dispatch_entry(
     let jump = instructions.get(index + 4)?;
     let (id_register, id) = match_cmp_id(compare)?;
 
-    if branch.mnemonic != Mnemonic::Jne
+    if !is_contiguous(&instructions[index..=index + 4])
+        || branch.mnemonic != Mnemonic::Jne
         || pop_register(pop)? != id_register
         || pop_flags.mnemonic != Mnemonic::Popfq
         || !pop_flags.operands.is_empty()
@@ -388,6 +431,320 @@ fn parse_dispatch_entry(
     })
 }
 
+fn is_contiguous(instructions: &[LogicalInstruction]) -> bool {
+    instructions
+        .windows(2)
+        .all(|pair| pair[1].rva == pair[0].rva || pair[1].rva == pair[0].end_rva)
+}
+
+fn parse_distributed_dispatchers(
+    instructions: &[LogicalInstruction],
+    rva_indices: &BTreeMap<u32, usize>,
+) -> Vec<CffDispatcher> {
+    let candidates = (0..instructions.len())
+        .filter_map(|index| {
+            parse_dispatch_entry(instructions, index)
+                .map(|entry| DispatchCandidate { index, entry })
+        })
+        .collect::<Vec<_>>();
+
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut candidates_by_rva = BTreeMap::<u32, Vec<usize>>::new();
+    let mut candidates_by_key = BTreeMap::<DispatchKey, Vec<usize>>::new();
+
+    for (candidate_index, candidate) in candidates.iter().enumerate() {
+        let key = dispatch_key(candidate.entry);
+        candidates_by_rva
+            .entry(candidate.entry.state.compare_rva)
+            .or_default()
+            .push(candidate_index);
+        candidates_by_key
+            .entry(key)
+            .or_default()
+            .push(candidate_index);
+    }
+
+    let mut possible_next = BTreeMap::<DispatchKey, BTreeSet<DispatchKey>>::new();
+    let mut reaches_trap = BTreeSet::new();
+
+    for (&key, group) in &candidates_by_key {
+        let current_rva = first_compare_rva(key, &candidates, &candidates_by_key);
+
+        for &candidate_index in group {
+            let candidate = candidates[candidate_index];
+            let walk = walk_dispatch_target(
+                instructions,
+                rva_indices,
+                &candidates,
+                &candidates_by_rva,
+                candidate.entry.next_rva,
+            );
+
+            if walk.reaches_trap {
+                reaches_trap.insert(key);
+            }
+
+            possible_next
+                .entry(key)
+                .or_default()
+                .extend(walk.next.into_iter().filter(|next| {
+                    next.id_register == key.id_register
+                        && first_compare_rva(*next, &candidates, &candidates_by_key) > current_rva
+                }));
+        }
+    }
+
+    // Comparison blocks are created in chain order. Later passes may put opaque
+    // gates between them, but they preserve that order in the output section.
+    // Resolve from the end so a decoy candidate is only usable if it reaches a
+    // complete chain ending at the dispatcher's trap block.
+    let mut keys = candidates_by_key.keys().copied().collect::<Vec<_>>();
+    keys.sort_by_key(|key| first_compare_rva(*key, &candidates, &candidates_by_key));
+
+    let mut next_by_key = BTreeMap::new();
+    let mut terminal_keys = BTreeSet::new();
+    let mut invalid_keys = BTreeSet::new();
+
+    for &key in keys.iter().rev() {
+        let next = possible_next.get(&key).and_then(|successors| {
+            successors
+                .iter()
+                .filter(|successor| {
+                    terminal_keys.contains(*successor) || next_by_key.contains_key(*successor)
+                })
+                .min_by_key(|successor| {
+                    first_compare_rva(**successor, &candidates, &candidates_by_key)
+                })
+                .copied()
+        });
+
+        if let Some(next) = next {
+            next_by_key.insert(key, next);
+        } else if reaches_trap.contains(&key) {
+            terminal_keys.insert(key);
+        } else {
+            invalid_keys.insert(key);
+        }
+    }
+
+    let incoming = next_by_key.values().copied().collect::<BTreeSet<_>>();
+    let mut roots = candidates_by_key
+        .keys()
+        .copied()
+        .filter(|key| !incoming.contains(key) && !invalid_keys.contains(key))
+        .collect::<Vec<_>>();
+    roots.sort_by_key(|key| first_compare_rva(*key, &candidates, &candidates_by_key));
+
+    let mut dispatchers = Vec::new();
+    let mut consumed = BTreeSet::new();
+
+    for root in roots {
+        if consumed.contains(&root) {
+            continue;
+        }
+
+        let mut chain = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut current = root;
+
+        loop {
+            if !seen.insert(current)
+                || invalid_keys.contains(&current)
+                || current.id_register != root.id_register
+            {
+                chain.clear();
+                break;
+            }
+
+            chain.push(current);
+
+            if terminal_keys.contains(&current) {
+                break;
+            }
+
+            let Some(&next) = next_by_key.get(&current) else {
+                chain.clear();
+                break;
+            };
+            current = next;
+        }
+
+        if chain.len() < 2 {
+            continue;
+        }
+
+        let states = chain
+            .iter()
+            .map(|key| merged_state(*key, &candidates, &candidates_by_key))
+            .collect::<Vec<_>>();
+
+        if states
+            .iter()
+            .map(|state| state.id)
+            .collect::<BTreeSet<_>>()
+            .len()
+            != states.len()
+            || states
+                .iter()
+                .map(|state| state.block_rva)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != states.len()
+        {
+            continue;
+        }
+
+        let marker_rva = states[0].compare_rva;
+        let end_rva = chain
+            .iter()
+            .flat_map(|key| candidates_by_key[key].iter())
+            .map(|&candidate_index| instructions[candidates[candidate_index].index + 4].end_rva)
+            .max()
+            .unwrap_or(marker_rva);
+
+        consumed.extend(chain);
+        dispatchers.push(CffDispatcher {
+            marker_rva,
+            end_rva,
+            id_register: root.id_register,
+            states,
+            setters: Vec::new(),
+            edges: Vec::new(),
+        });
+    }
+
+    dispatchers
+}
+
+fn dispatch_key(entry: DispatchEntry) -> DispatchKey {
+    DispatchKey {
+        id_register: entry.id_register,
+        id: entry.state.id,
+        block_rva: entry.state.block_rva,
+    }
+}
+
+fn first_compare_rva(
+    key: DispatchKey,
+    candidates: &[DispatchCandidate],
+    candidates_by_key: &BTreeMap<DispatchKey, Vec<usize>>,
+) -> u32 {
+    candidates_by_key[&key]
+        .iter()
+        .map(|&index| candidates[index].entry.state.compare_rva)
+        .min()
+        .unwrap_or(u32::MAX)
+}
+
+fn merged_state(
+    key: DispatchKey,
+    candidates: &[DispatchCandidate],
+    candidates_by_key: &BTreeMap<DispatchKey, Vec<usize>>,
+) -> CffState {
+    let group = &candidates_by_key[&key];
+    let first = candidates[group[0]].entry.state;
+
+    CffState {
+        compare_rva: group
+            .iter()
+            .map(|&index| candidates[index].entry.state.compare_rva)
+            .min()
+            .unwrap_or(first.compare_rva),
+        jump_rva: group
+            .iter()
+            .map(|&index| candidates[index].entry.state.jump_rva)
+            .min()
+            .unwrap_or(first.jump_rva),
+        compare_from_vm: group
+            .iter()
+            .any(|&index| candidates[index].entry.state.compare_from_vm),
+        ..first
+    }
+}
+
+fn walk_dispatch_target(
+    instructions: &[LogicalInstruction],
+    rva_indices: &BTreeMap<u32, usize>,
+    candidates: &[DispatchCandidate],
+    candidates_by_rva: &BTreeMap<u32, Vec<usize>>,
+    start_rva: u32,
+) -> DispatchWalk {
+    let Some(&start) = rva_indices.get(&start_rva) else {
+        return DispatchWalk::default();
+    };
+    let mut walk = DispatchWalk::default();
+    let mut pending = VecDeque::from([start]);
+    let mut visited = BTreeSet::new();
+
+    while let Some(index) = pending.pop_front() {
+        if !visited.insert(index) {
+            continue;
+        }
+
+        let instruction = &instructions[index];
+
+        if let Some(candidate_indices) = candidates_by_rva.get(&instruction.rva) {
+            walk.next.extend(
+                candidate_indices
+                    .iter()
+                    .map(|&candidate_index| dispatch_key(candidates[candidate_index].entry)),
+            );
+            continue;
+        }
+
+        if instruction.mnemonic == Mnemonic::Int3 {
+            walk.reaches_trap = true;
+            continue;
+        }
+
+        match instruction.flow_control {
+            FlowControl::UnconditionalBranch => {
+                push_direct_target(instruction, rva_indices, &mut pending);
+            }
+            FlowControl::ConditionalBranch => {
+                push_direct_target(instruction, rva_indices, &mut pending);
+                push_fallthrough(instructions, index, &mut pending);
+            }
+            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {
+                push_fallthrough(instructions, index, &mut pending);
+            }
+            FlowControl::Interrupt => walk.reaches_trap = true,
+            FlowControl::IndirectBranch
+            | FlowControl::Return
+            | FlowControl::XbeginXabortXend
+            | FlowControl::Exception => {}
+        }
+    }
+
+    walk
+}
+
+fn push_direct_target(
+    instruction: &LogicalInstruction,
+    rva_indices: &BTreeMap<u32, usize>,
+    pending: &mut VecDeque<usize>,
+) {
+    if let Some(next) = instruction
+        .direct_target
+        .and_then(|target| rva_indices.get(&target))
+    {
+        pending.push_back(*next);
+    }
+}
+
+fn push_fallthrough(
+    instructions: &[LogicalInstruction],
+    index: usize,
+    pending: &mut VecDeque<usize>,
+) {
+    if let Some(next) = fallthrough_index(instructions, index) {
+        pending.push_back(next);
+    }
+}
+
 fn find_setters(
     instructions: &[LogicalInstruction],
     rva_indices: &BTreeMap<u32, usize>,
@@ -399,6 +756,7 @@ fn find_setters(
         .map(|state| (state.id, state.block_rva))
         .collect::<BTreeMap<_, _>>();
     let mut setters = Vec::new();
+    let mut reachable_targets = BTreeMap::new();
 
     for index in 0..instructions.len().saturating_sub(3) {
         let push_flags = &instructions[index];
@@ -406,25 +764,11 @@ fn find_setters(
         let write = &instructions[index + 2];
         let jump = &instructions[index + 3];
 
-        if push_flags.mnemonic != Mnemonic::Pushfq
+        if !is_contiguous(&instructions[index..=index + 3])
+            || push_flags.mnemonic != Mnemonic::Pushfq
             || !push_flags.operands.is_empty()
             || push_register(push) != Some(dispatcher.id_register)
             || jump.mnemonic != Mnemonic::Jmp
-        {
-            continue;
-        }
-
-        let Some(jump_target) = jump.direct_target else {
-            continue;
-        };
-
-        if jump_target != dispatcher.marker_rva
-            && !can_reach(
-                instructions,
-                rva_indices,
-                jump_target,
-                dispatcher.marker_rva,
-            )
         {
             continue;
         }
@@ -440,6 +784,24 @@ fn find_setters(
         let Some(&block_rva) = states.get(&id) else {
             continue;
         };
+
+        let Some(jump_target) = jump.direct_target else {
+            continue;
+        };
+
+        let reaches_dispatcher = *reachable_targets.entry(jump_target).or_insert_with(|| {
+            jump_target == dispatcher.marker_rva
+                || can_reach(
+                    instructions,
+                    rva_indices,
+                    jump_target,
+                    dispatcher.marker_rva,
+                )
+        });
+
+        if !reaches_dispatcher {
+            continue;
+        }
 
         setters.push(CffSetter {
             start_rva: push_flags.rva,
@@ -462,8 +824,6 @@ fn can_reach(
     start_rva: u32,
     target_rva: u32,
 ) -> bool {
-    const MAX_VISITED: usize = 1024;
-
     let Some(&start) = rva_indices.get(&start_rva) else {
         return false;
     };
@@ -471,7 +831,7 @@ fn can_reach(
     let mut visited = BTreeSet::new();
 
     while let Some(index) = pending.pop_front() {
-        if !visited.insert(index) || visited.len() > MAX_VISITED {
+        if !visited.insert(index) {
             continue;
         }
 
@@ -707,7 +1067,7 @@ mod tests {
 
     #[test]
     fn parses_dispatcher_with_vm_lifted_compares() {
-        let instructions = vec![
+        let mut instructions = vec![
             logical(
                 0x1000,
                 Mnemonic::Nop,
@@ -803,6 +1163,8 @@ mod tests {
                 false,
             ),
         ];
+        make_contiguous(&mut instructions, 1, 5);
+        make_contiguous(&mut instructions, 6, 10);
 
         let dispatcher = parse_dispatcher(&instructions, 0).expect("valid dispatcher");
 
@@ -815,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn follows_bounded_opaque_gate_to_dispatcher() {
+    fn follows_opaque_gate_to_dispatcher() {
         let instructions = vec![
             logical(
                 0x1000,
@@ -867,6 +1229,136 @@ mod tests {
 
         assert!(can_reach(&instructions, &rva_indices, 0x1000, 0x1003));
         assert!(!can_reach(&instructions, &rva_indices, 0x1000, 0x3000));
+    }
+
+    #[test]
+    fn recovers_dispatcher_split_by_opaque_gates() {
+        let mut instructions = Vec::new();
+        instructions.extend(dispatch_entry(0x100, 0x1111, 0x1000, 0x200));
+        instructions.push(logical(
+            0x200,
+            Mnemonic::Je,
+            vec![],
+            Some(0x250),
+            FlowControl::ConditionalBranch,
+            false,
+        ));
+        instructions.push(logical(
+            0x201,
+            Mnemonic::Jmp,
+            vec![],
+            Some(0x300),
+            FlowControl::UnconditionalBranch,
+            false,
+        ));
+
+        // This looks like a dispatcher entry, but its miss path cannot reach
+        // another entry or the trap. The real opaque path continues at 0x300.
+        instructions.extend(dispatch_entry(0x250, 0x0001, 0x300, 0x900));
+        instructions.extend(dispatch_entry(0x300, 0x2222, 0x2000, 0x400));
+        instructions.push(logical(
+            0x400,
+            Mnemonic::Jmp,
+            vec![],
+            Some(0x500),
+            FlowControl::UnconditionalBranch,
+            false,
+        ));
+        instructions.extend(dispatch_entry(0x500, 0x3333, 0x3000, 0x600));
+        instructions.push(logical(
+            0x600,
+            Mnemonic::Int3,
+            vec![],
+            None,
+            FlowControl::Interrupt,
+            false,
+        ));
+        instructions.push(logical(
+            0x900,
+            Mnemonic::Ret,
+            vec![],
+            None,
+            FlowControl::Return,
+            false,
+        ));
+        instructions.sort_by_key(|instruction| instruction.rva);
+
+        let rva_indices = instructions
+            .iter()
+            .enumerate()
+            .map(|(index, instruction)| (instruction.rva, index))
+            .collect::<BTreeMap<_, _>>();
+        let dispatchers = parse_distributed_dispatchers(&instructions, &rva_indices);
+
+        assert_eq!(dispatchers.len(), 1);
+        assert_eq!(dispatchers[0].marker_rva, 0x100);
+        assert_eq!(
+            dispatchers[0]
+                .states
+                .iter()
+                .map(|state| state.id)
+                .collect::<Vec<_>>(),
+            [0x1111, 0x2222, 0x3333]
+        );
+    }
+
+    fn dispatch_entry(
+        base: u32,
+        id: u16,
+        block_rva: u32,
+        next_rva: u32,
+    ) -> Vec<LogicalInstruction> {
+        vec![
+            logical(
+                base,
+                Mnemonic::Cmp,
+                vec![
+                    register(GpRegister::R9, 32),
+                    LogicalOperand::Immediate(u64::from(id)),
+                ],
+                None,
+                FlowControl::Next,
+                true,
+            ),
+            logical(
+                base + 1,
+                Mnemonic::Jne,
+                vec![],
+                Some(next_rva),
+                FlowControl::ConditionalBranch,
+                false,
+            ),
+            logical(
+                base + 2,
+                Mnemonic::Pop,
+                vec![register(GpRegister::R9, 64)],
+                None,
+                FlowControl::Next,
+                false,
+            ),
+            logical(
+                base + 3,
+                Mnemonic::Popfq,
+                vec![],
+                None,
+                FlowControl::Next,
+                false,
+            ),
+            logical(
+                base + 4,
+                Mnemonic::Jmp,
+                vec![],
+                Some(block_rva),
+                FlowControl::UnconditionalBranch,
+                false,
+            ),
+        ]
+    }
+
+    fn make_contiguous(instructions: &mut [LogicalInstruction], first: usize, last: usize) {
+        for index in first..last {
+            instructions[index].end_rva = instructions[index + 1].rva;
+        }
     }
 
     fn logical(

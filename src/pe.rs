@@ -1,4 +1,5 @@
-use goblin::pe::{PE, section_table::IMAGE_SCN_MEM_EXECUTE};
+use goblin::options::ParseMode;
+use goblin::pe::{PE, options::ParseOptions, section_table::IMAGE_SCN_MEM_EXECUTE};
 
 use crate::error::{Error, Result};
 
@@ -22,7 +23,16 @@ pub struct PeImage<'a> {
 
 impl<'a> PeImage<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
-        let pe = PE::parse(bytes)?;
+        // Current binprotect can leave a non-empty relocation directory at RVA
+        // zero. We do not consume relocations, imports, resources, or TLS data.
+        let mut options = ParseOptions::default()
+            .with_parse_mode(ParseMode::Permissive)
+            .with_parse_tls_data(false)
+            .with_parse_resources(false)
+            .with_parse_imports(false);
+        options.parse_attribute_certificates = false;
+
+        let pe = PE::parse_with_opts(bytes, &options)?;
 
         if !pe.is_64 {
             return Err(Error::Unsupported(
@@ -32,6 +42,19 @@ impl<'a> PeImage<'a> {
 
         if pe.header.coff_header.machine != 0x8664 {
             return Err(Error::Unsupported("only x86-64 PE images are supported"));
+        }
+
+        let has_exception_directory = pe
+            .header
+            .optional_header
+            .as_ref()
+            .and_then(|header| header.data_directories.get_exception_table())
+            .is_some();
+
+        if has_exception_directory && pe.exception_data.is_none() {
+            return Err(Error::Malformed(
+                "PE exception directory could not be parsed".into(),
+            ));
         }
 
         Ok(Self { bytes, pe })

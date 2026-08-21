@@ -41,7 +41,7 @@ input file.
 - randomized 14-register VM stack mapping recovery
 - handler, register, immediate, and memory operand recovery
 - virtual CFG reconstruction and readable pseudo lift
-- control flow flattening state and edge recovery
+- contiguous and pass-split control flow flattening recovery
 - opaque predicate and linear substitution recovery
 - source-pattern MBA recovery with a bounded Z3 fallback
 - JSON, JSONL, and plain text reports
@@ -72,15 +72,15 @@ binprotect-devirt.exe protected.exe --output analysis
 ## sample output
 
 ```text
-[*] Loaded: fixture-all.exe
+[*] Loaded: freestanding-all.exe
 [+] ImageBase: 0x140000000
-[+] VM: segments=26 operations=62 handlers=62/62 lifted=62/62
-[+] CFF: dispatchers=2 states=7 recovered_edges=1
-[+] Native cleanup: opaque=10 linear=30 mba=63
+[+] VM: segments=75 operations=93 handlers=93/93 lifted=93/93
+[+] CFF: dispatchers=2 states=16 recovered_edges=16
+[+] Native cleanup: opaque=0 linear=297 mba=648
 [+] Diagnostics: 1
-[+] Runtime: 0.015s
-[+] Output: fixture-all-devirt
-[!] ignored runtime function 0x4fda..0x51f6: invalid protected image: range 0x4fda..0x51f6 exceeds its executable section
+[+] Runtime: 0.026s
+[+] Output: freestanding-all-devirt
+[!] ignored runtime function 0x1194f..0x10d9: invalid protected image: runtime function 0x1194f has an invalid end RVA 0x10d9
 ```
 
 the normal console output continues with the recovered VM lift, CFF states, opaque
@@ -107,9 +107,11 @@ the executable.
 ## support boundary
 
 this release is source-matched against binprotect commit
-[`437c5810`](https://github.com/noahware/binprotect/commit/437c5810dbebc766bd64fb4a12b66653855bdd57).
-it supports the x86-64 PE output and the VM, CFF, opaque predicate, linear
-substitution, and MBA implementations present at that revision.
+[`067c2db7`](https://github.com/noahware/binprotect/commit/067c2db79196e4809685e9af1862fd3222a41d80).
+it also keeps the earlier `437c5810` layout covered. the current protector moved
+CFF comparison blocks behind independently rewritten opaque/VM paths and may leave
+a non-empty base relocation directory at RVA zero; both outputs are handled without
+relaxing the VM, handler, or exception-range checks.
 
 unknown handlers stay unknown and failed structural checks are written as diagnostics;
 the tool does not invent a clean lift when the evidence is incomplete. x86 PE, ELF,
@@ -118,15 +120,18 @@ contract.
 
 ## validation
 
-the normal test suite contains 20 source-level tests. three additional ignored tests
-exercise a local authorized corpus: a complete pass fixture, five independently
-randomized VM builds, and protected real-world programs. no test executables are kept
-in this repository.
+the normal test suite contains 21 source-level tests. four ignored tests use local
+authorized corpora: the original fixture set, five randomized VM builds, protected
+real-world programs, and three samples generated from current binprotect main. no
+test executable is kept in this repository.
 
 ```powershell
 cargo test --release --locked
 $env:BINPROTECT_CORPUS = "C:\path\to\corpus"
 cargo test --release --locked -- --include-ignored
+
+$env:BINPROTECT_CURRENT_CORPUS = "C:\path\to\current-corpus"
+cargo test --release --locked current_upstream_samples_match_golden_counts -- --ignored
 ```
 
 exact counts, hashes, and upstream runtime failures are recorded in

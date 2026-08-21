@@ -133,6 +133,62 @@ fn real_world_samples_match_golden_counts() {
     );
 }
 
+#[test]
+#[ignore = "requires the corpus generated with current binprotect main"]
+fn current_upstream_samples_match_golden_counts() {
+    let bytes = read_current_corpus("protected/freestanding-vm.exe");
+    let image = PeImage::parse(&bytes).expect("parse current freestanding-vm.exe");
+    let discovery = discover_segments(&image).expect("discover current VM-only segments");
+    assert_vm_recovery(&discovery.segments, 31, 44);
+    assert_eq!(
+        recover_opaque(&image, &discovery.segments)
+            .unwrap()
+            .predicates
+            .len(),
+        15
+    );
+
+    let bytes = read_current_corpus("protected/freestanding-all.exe");
+    let image = PeImage::parse(&bytes).expect("parse current freestanding-all.exe");
+    let discovery = discover_segments(&image).expect("discover current full-pass segments");
+    assert_vm_recovery(&discovery.segments, 75, 93);
+    assert_cff_recovery(&image, &discovery.segments, 2, 16, 16);
+    assert_eq!(
+        recover_linear(&image, &discovery.segments)
+            .unwrap()
+            .recoveries
+            .len(),
+        297
+    );
+    assert_eq!(
+        recover_mba(&image, &discovery.segments)
+            .unwrap()
+            .recoveries
+            .len(),
+        648
+    );
+
+    let bytes = read_current_corpus("protected/current-all.exe");
+    let image = PeImage::parse(&bytes).expect("parse current CRT stress sample");
+    let discovery = discover_segments(&image).expect("discover current CRT stress segments");
+    assert_vm_recovery(&discovery.segments, 16_047, 18_313);
+    assert_cff_recovery(&image, &discovery.segments, 3, 83, 82);
+    assert_eq!(
+        recover_linear(&image, &discovery.segments)
+            .unwrap()
+            .recoveries
+            .len(),
+        1_422
+    );
+    assert_eq!(
+        recover_mba(&image, &discovery.segments)
+            .unwrap()
+            .recoveries
+            .len(),
+        3_101
+    );
+}
+
 fn analyze_vm(relative: &str) -> Vec<VmSegment> {
     let bytes = read_corpus(relative);
     let image = PeImage::parse(&bytes).expect("parse protected corpus sample");
@@ -165,6 +221,30 @@ fn assert_vm_recovery(
     assert_eq!(sources, expected_operations);
 }
 
+fn assert_cff_recovery(
+    image: &PeImage<'_>,
+    segments: &[VmSegment],
+    expected_dispatchers: usize,
+    expected_states: usize,
+    expected_edges: usize,
+) {
+    let cff = recover_cff(image, segments).expect("recover corpus CFF");
+    let states = cff
+        .dispatchers
+        .iter()
+        .map(|dispatcher| dispatcher.states.len())
+        .sum::<usize>();
+    let edges = cff
+        .dispatchers
+        .iter()
+        .map(|dispatcher| dispatcher.edges.len())
+        .sum::<usize>();
+
+    assert_eq!(cff.dispatchers.len(), expected_dispatchers);
+    assert_eq!(states, expected_states);
+    assert_eq!(edges, expected_edges);
+}
+
 fn semantic_fingerprint(segments: &[VmSegment]) -> Vec<String> {
     segments
         .iter()
@@ -181,6 +261,14 @@ fn semantic_fingerprint(segments: &[VmSegment]) -> Vec<String> {
 
 fn read_corpus(relative: &str) -> Vec<u8> {
     let path = corpus_root().join(Path::new(relative));
+    fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+fn read_current_corpus(relative: &str) -> Vec<u8> {
+    let root = env::var_os("BINPROTECT_CURRENT_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../corpus-current"));
+    let path = root.join(Path::new(relative));
     fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
